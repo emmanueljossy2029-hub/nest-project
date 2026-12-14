@@ -1,6 +1,9 @@
-# Deployment: Docker Compose on EC2 (Amazon ECR)
+# Deployment: GitHub Actions → Amazon ECR → EC2
 
-This project includes [docker-compose.prod.yml](docker-compose.prod.yml) for running the containerized stack behind a host reverse proxy (Nginx):
+Every push to `main` (or a manual **Run workflow**) runs [.github/workflows/deploy.yml](.github/workflows/deploy.yml):
+
+1. **build**: builds `client/` and `server/` images in parallel and pushes them to ECR as `student-frontend` / `student-backend`, tagged with the commit SHA and `latest`. The ECR repositories are created automatically if they don't exist.
+2. **deploy**: copies [docker-compose.prod.yml](docker-compose.prod.yml) to `~/student-app` on the EC2 instance over SSH, logs Docker in to ECR with a short-lived token, pulls the SHA-tagged images, restarts the stack, waits for healthchecks, and smoke-tests `/api/health`.
 
 ```text
 Browser ──:80──▶ host Nginx ──▶ 127.0.0.1:3000 frontend container (React + Nginx, proxies /api)
@@ -9,9 +12,11 @@ Browser ──:80──▶ host Nginx ──▶ 127.0.0.1:3000 frontend containe
 
 ---
 
-## 1. IAM Permissions (if pushing images via CI/CD to ECR)
+## One-time setup
 
-Grant your CI IAM user permissions to push to `student-*` ECR repositories:
+### 1. IAM user for GitHub Actions
+
+Create an IAM user (programmatic access only) with this policy:
 
 ```json
 {
@@ -31,16 +36,20 @@ Grant your CI IAM user permissions to push to `student-*` ECR repositories:
 }
 ```
 
-## 2. Host Nginx Setup (Ubuntu EC2)
+The EC2 instance needs **no** IAM role or AWS keys: the workflow passes it a 12-hour ECR login token.
 
-- **Security group inbound**: Allow `22` (SSH) and `80` (HTTP) / `443` (HTTPS). Keep `3001` and `27017` closed externally.
-- Create `/etc/nginx/sites-available/student-management`:
+### 2. EC2 instance
+
+- **AMI**: Ubuntu 22.04 or 24.04 (the workflow installs Docker + Compose on first deploy). `t3.small` or larger is recommended.
+- **Security group inbound**: `22` (SSH) and `80` (HTTP) / `443` (HTTPS). Do **not** open `3001` or `27017`.
+- Use an **Elastic IP** so the address doesn't change on reboot.
+- **Host Nginx** (port 80) proxies to the frontend container on `127.0.0.1:3000`. Create `/etc/nginx/sites-available/student-app`:
 
 ```nginx
 server {
     listen 80 default_server;
     listen [::]:80 default_server;
-    server_name _;
+    server_name _;            # or your domain
 
     client_max_body_size 1m;
 
@@ -55,32 +64,36 @@ server {
 }
 ```
 
-Enable and reload Nginx:
-
 ```bash
 sudo rm -f /etc/nginx/sites-enabled/default
-sudo ln -s /etc/nginx/sites-available/student-management /etc/nginx/sites-enabled/student-management
+sudo ln -s /etc/nginx/sites-available/student-app /etc/nginx/sites-enabled/student-app
 sudo nginx -t && sudo systemctl reload nginx
 ```
 
-## 3. Production `.env` Alongside `docker-compose.prod.yml`
+### 3. GitHub repository secrets
 
-```env
-ECR_REGISTRY=<account-id>.dkr.ecr.<region>.amazonaws.com
-FRONTEND_REPOSITORY=student-frontend
-BACKEND_REPOSITORY=student-backend
-IMAGE_TAG=latest
-CLIENT_URL=http://<your-domain-or-elastic-ip>
-MONGODB_URI=mongodb://mongodb:27017/student_management
-```
+*Settings → Secrets and variables → Actions → New repository secret*
 
-> **Note:** `CLIENT_URL` must match the exact origin(s) users open in the browser (comma-separated origins supported), otherwise CORS will reject API write requests.
+| Secret                  | Value                                                                                              |
+| ----------------------- | -------------------------------------------------------------------------------------------------- |
+| `AWS_ACCESS_KEY_ID`     | IAM user access key                                                                                |
+| `AWS_SECRET_ACCESS_KEY` | IAM user secret key                                                                                |
+| `AWS_REGION`            | e.g. `ap-south-1`                                                                                  |
+| `EC2_HOST`              | EC2 public IP / DNS (Elastic IP)                                                                   |
+| `EC2_SSH_KEY`           | Full contents of the instance's `.pem` private key                                                 |
+| `EC2_USERNAME`          | *(optional)* defaults to `ubuntu`                                                                  |
+| `CLIENT_URL`            | Exact URL users open, e.g. `http://<Elastic IP>` (comma-separate several). Must match for CORS     |
+| `MONGODB_URI`           | *(optional)* defaults to `mongodb://mongodb:27017/student_management`; set an Atlas URI if desired |
 
-## 4. Operations
+`CLIENT_URL` and `MONGODB_URI` are written to `~/student-app/.env` (mode `600`) on every deploy.
+
+The deploy job uses a `production` environment. GitHub creates it on first run. To require a manual approval before each deploy, add **Required reviewers** under *Settings → Environments → production*.
+
+## Operations
 
 ```bash
-docker compose -f docker-compose.prod.yml pull
-docker compose -f docker-compose.prod.yml up -d
-docker compose -f docker-compose.prod.yml ps
-docker compose -f docker-compose.prod.yml logs -f backend
+# On the server
+cd ~/student-app
+sudo docker compose -f docker-compose.prod.yml ps
+sudo docker compose -f docker-compose.prod.yml logs -f backend
 ```

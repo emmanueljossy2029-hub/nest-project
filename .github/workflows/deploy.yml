@@ -1,0 +1,163 @@
+name: Build and Deploy to EC2
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build & Push Docker Images
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - service: frontend
+            context: ./client
+            repository: student-frontend
+          - service: backend
+            context: ./server
+            repository: student-backend
+    outputs:
+      ecr_registry: ${{ steps.login-ecr.outputs.registry }}
+      image_tag: ${{ github.sha }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Log in to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Ensure ECR repository exists
+        env:
+          REPOSITORY: ${{ matrix.repository }}
+        run: |
+          aws ecr describe-repositories --repository-names "$REPOSITORY" >/dev/null 2>&1 || \
+            aws ecr create-repository --repository-name "$REPOSITORY" >/dev/null
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push ${{ matrix.service }} image
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          push: true
+          tags: |
+            ${{ steps.login-ecr.outputs.registry }}/${{ matrix.repository }}:${{ github.sha }}
+            ${{ steps.login-ecr.outputs.registry }}/${{ matrix.repository }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    name: Deploy to EC2
+    needs: build
+    runs-on: ubuntu-latest
+    environment: production
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Prepare SSH key and ECR token
+        id: prep
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "${{ secrets.EC2_SSH_KEY }}" > ~/.ssh/ec2_key.pem
+          chmod 600 ~/.ssh/ec2_key.pem
+          ECR_PASSWORD=$(aws ecr get-login-password --region "${{ secrets.AWS_REGION }}")
+          echo "::add-mask::$ECR_PASSWORD"
+          echo "ecr_password=$ECR_PASSWORD" >> "$GITHUB_OUTPUT"
+
+      - name: Copy docker-compose.prod.yml to EC2
+        env:
+          EC2_USER: ${{ secrets.EC2_USERNAME || 'ubuntu' }}
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+        run: |
+          ssh -i ~/.ssh/ec2_key.pem -o StrictHostKeyChecking=accept-new "$EC2_USER@$EC2_HOST" "mkdir -p ~/student-app"
+          scp -i ~/.ssh/ec2_key.pem -o StrictHostKeyChecking=accept-new docker-compose.prod.yml "$EC2_USER@$EC2_HOST:~/student-app/docker-compose.prod.yml"
+
+      - name: Deploy containers on EC2
+        env:
+          EC2_USER: ${{ secrets.EC2_USERNAME || 'ubuntu' }}
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          ECR_REGISTRY: ${{ needs.build.outputs.ecr_registry }}
+          ECR_PASSWORD: ${{ steps.prep.outputs.ecr_password }}
+          IMAGE_TAG: ${{ needs.build.outputs.image_tag }}
+          CLIENT_URL: ${{ secrets.CLIENT_URL }}
+          MONGODB_URI: ${{ secrets.MONGODB_URI }}
+        run: |
+          ssh -i ~/.ssh/ec2_key.pem -o StrictHostKeyChecking=accept-new "$EC2_USER@$EC2_HOST" bash -s <<'REMOTE_SCRIPT'
+          set -euo pipefail
+
+          if ! command -v docker >/dev/null 2>&1; then
+            sudo apt-get update -y
+            sudo apt-get install -y ca-certificates curl
+            sudo install -m 0755 -d /etc/apt/keyrings
+            sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+            sudo chmod a+r /etc/apt/keyrings/docker.asc
+            echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" | sudo tee /etc/apt/sources.list.d/docker.list >/dev/null
+            sudo apt-get update -y
+            sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+          fi
+
+          cd ~/student-app
+
+          {
+            echo "ECR_REGISTRY=$ECR_REGISTRY"
+            echo "FRONTEND_REPOSITORY=student-frontend"
+            echo "BACKEND_REPOSITORY=student-backend"
+            echo "IMAGE_TAG=$IMAGE_TAG"
+            echo "CLIENT_URL=$CLIENT_URL"
+            if [ -n "${MONGODB_URI:-}" ]; then
+              echo "MONGODB_URI=$MONGODB_URI"
+            else
+              echo "MONGODB_URI=mongodb://mongodb:27017/student_management"
+            fi
+          } > .env
+          chmod 600 .env
+
+          printf '%s' "$ECR_PASSWORD" | sudo docker login --username AWS --password-stdin "$ECR_REGISTRY"
+          sudo docker compose -f docker-compose.prod.yml pull
+          sudo docker compose -f docker-compose.prod.yml up -d --remove-orphans
+
+          # Wait for frontend & backend healthchecks and smoke-test /api/health
+          for i in $(seq 1 24); do
+            if curl -fsS http://127.0.0.1:3000/api/health >/dev/null 2>&1; then
+              echo "Deployment healthy!"
+              sudo docker compose -f docker-compose.prod.yml ps
+              exit 0
+            fi
+            sleep 5
+          done
+
+          echo "Healthcheck timed out:"
+          sudo docker compose -f docker-compose.prod.yml ps
+          sudo docker compose -f docker-compose.prod.yml logs --tail=50
+          exit 1
+          REMOTE_SCRIPT
+
+      - name: Clean up SSH key
+        if: always()
+        run: rm -f ~/.ssh/ec2_key.pem
